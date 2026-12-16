@@ -1,0 +1,147 @@
+esphome:
+  name: ceiling-fan-rf
+  includes:
+    - signals.h
+    - cc1101.h
+  libraries:
+    - SPI
+  on_boot:
+    - lambda: 'cc_init();'
+
+esp8266:
+  board: d1_mini
+
+logger:
+api:
+ota:
+  - platform: esphome
+
+wifi:
+  ssid: !secret wifi_ssid
+  password: !secret wifi_password
+  power_save_mode: none   # light sleep wakes the radio in bursts that corrupt RF reception
+
+# Assumed device state. RF is one-way, so HA can only remember what it last sent or heard.
+globals:
+  - id: light_on          # assumed light state: the remote's light button only toggles, RF is one-way
+    type: bool
+    initial_value: 'false'
+  - id: last_speed        # last speed sent to the fan (0 = off); RF is one-way, so this is assumed state
+    type: int
+    initial_value: '0'
+  - id: last_dir          # 0 = forward (fan), 1 = reverse (exhaust)
+    type: int
+    initial_value: '0'
+
+# RX: CC1101 GDO2 -> D2 (GPIO4). Pulse timings go to cc_rx_match() in cc1101.h.
+remote_receiver:
+  id: rf_rx
+  pin:
+    number: GPIO4      # D2, wired to CC1101 GDO2
+    mode: INPUT
+  idle: 5ms            # frames repeat with ~9ms gaps: one small capture per frame
+  filter: 150us        # real pulses are >=220us; drops shorter RX noise
+  buffer_size: 4kb
+  on_raw:
+    - lambda: 'cc_rx_match(x);'
+
+interval:
+  - interval: 1s        # watchdog: the CC1101 can drop to IDLE (or reset), then it stops receiving
+    then:
+      - lambda: |-
+          uint8_t st = cc_status(0x35) & 0x1F;       // MARCSTATE: 13 = RX
+          if (st == 1 || st == 0 || st == 17 || st == 22) {   // IDLE / SLEEP / RX overflow / TX underflow
+            ESP_LOGW("cc1101", "radio was in state %d, not RX: reconfiguring", st);
+            cc_init();
+          }
+  - interval: 100ms     # apply a remote press heard over RF to the HA state, without re-transmitting
+    then:
+      - lambda: |-
+          int s = rx_signal;
+          if (s < 0) return;
+          rx_signal = -1;
+          if (s >= 5 && s <= 11) {                 // speed 0..6
+            int speed = s - 5;
+            id(last_speed) = speed;                // makes the fan's on_state skip re-sending
+            auto call = id(ceiling_fan).make_call();
+            call.set_state(speed > 0);
+            if (speed > 0) call.set_speed(speed);
+            call.perform();
+          } else if (s == 2 || s == 4) {            // fan / exhaust direction
+            id(last_dir) = (s == 4) ? 1 : 0;       // makes the fan's on_state skip re-sending
+            auto call = id(ceiling_fan).make_call();
+            call.set_direction(s == 4 ? esphome::fan::FanDirection::REVERSE : esphome::fan::FanDirection::FORWARD);
+            call.perform();
+          } else if (s == 1) {                     // light toggle pressed on the remote
+            id(light_on) = !id(light_on);          // makes write_action skip re-sending
+            auto call = id(ceiling_fan_light).make_call();
+            call.set_state(id(light_on));
+            call.perform();
+          }
+
+# Fan: speed 0 = off. Speed and direction changes are sent as the matching remote signals.
+fan:
+  - platform: template
+    name: "Ceiling fan"
+    id: ceiling_fan
+    speed_count: 6
+    has_direction: true
+    restore_mode: ALWAYS_OFF
+    on_state:
+      - lambda: |-
+          int target = id(ceiling_fan).state ? id(ceiling_fan).speed : 0;
+          if (target != id(last_speed)) {
+            id(last_speed) = target;
+            cc_send(SIGNALS[5 + target].data, SIGNALS[5 + target].len);  // SIGNALS[5] = speed 0 (off)
+          }
+          int dir = id(ceiling_fan).direction == esphome::fan::FanDirection::REVERSE ? 1 : 0;
+          if (dir != id(last_dir)) {
+            id(last_dir) = dir;
+            int sig = dir ? 4 : 2;                                       // 4 = exhaust, 2 = fan
+            cc_send(SIGNALS[sig].data, SIGNALS[sig].len);
+          }
+
+# Light: the remote's light button only toggles, so HA's state is assumed (see the resync button).
+output:
+  - platform: template
+    id: light_toggle
+    type: binary
+    write_action:
+      - lambda: |-
+          if (state == id(light_on)) return;
+          id(light_on) = state;
+          cc_send(SIGNALS[1].data, SIGNALS[1].len);  // the remote's light button toggles
+
+light:
+  - platform: binary
+    name: "Ceiling fan light"
+    id: ceiling_fan_light
+    output: light_toggle
+    restore_mode: ALWAYS_OFF
+
+# Stateless remote buttons (SIGNALS[] indexes: see signals.h)
+button:
+  - platform: template
+    name: "Ceiling fan light resync"     # use when HA shows the wrong light state: flips it without sending
+    on_press:
+      - lambda: |-
+          id(light_on) = !id(light_on);
+          auto call = id(ceiling_fan_light).make_call();
+          call.set_state(id(light_on));
+          call.perform();
+  - platform: template
+    name: "Ceiling fan wave"
+    on_press:
+      - lambda: 'cc_send(SIGNALS[3].data, SIGNALS[3].len);'
+  - platform: template
+    name: "Ceiling fan 1h sleep"
+    on_press:
+      - lambda: 'cc_send(SIGNALS[12].data, SIGNALS[12].len);'
+  - platform: template
+    name: "Ceiling fan 2h sleep"
+    on_press:
+      - lambda: 'cc_send(SIGNALS[13].data, SIGNALS[13].len);'
+  - platform: template
+    name: "Ceiling fan 4h sleep"
+    on_press:
+      - lambda: 'cc_send(SIGNALS[14].data, SIGNALS[14].len);'
