@@ -4,6 +4,8 @@ ESPHome firmware that connects a **Ventisol Fênix Inverter** ceiling fan, contr
 
 It both **sends** the remote's signals and **listens** for the physical remote, so Home Assistant stays roughly in sync when someone uses the remote.
 
+> **Compatibility:** this has only been used with one fan and its remote. Other units may need their own signal captures (see [Using a different remote](#using-a-different-remote)).
+
 ## Hardware
 
 - Wemos D1 mini (ESP8266)
@@ -116,3 +118,7 @@ esphome logs ceiling-fan-rf.yaml
 ```
 
 Recognized presses are logged as `RX: <name>`. Rejected frames are logged at `DEBUG` level, which is ESPHome's default.
+
+## License
+
+[MIT](LICENSE)
